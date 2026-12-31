@@ -8,6 +8,7 @@ import { isActive, useMachineOperations, useMachines } from '../../platform/agen
 import type { Machine, MachineEvent, MachineOperation, Workload } from '../../platform/agents/machines'
 import { usePlatformSession } from '../../platform/auth/queries'
 import { scheduleLabel } from '../../platform/core/schedule'
+import { CronHistory } from './cron-history'
 import { MachineEnrollment } from './machine-enrollment'
 import { ResourceStrip } from './machine-resources'
 import './machines.css'
@@ -51,6 +52,7 @@ function elapsed(seconds?: number) {
 }
 
 function observed(item: Workload) {
+  if (item.cron_observation) return item.schedule ? '已读取计划' : '计划待核实'
   if (item.service_unit) {
     switch (item.observed_state) {
       case 'running': return item.probe === 'http' ? 'HTTP 就绪' : '运行中'
@@ -174,17 +176,19 @@ function MachineDetail({ machine, wallet, stale }: { machine: Machine; wallet: s
             {rows.map((item) => {
               const expired = outdated || item.stale !== false || !item.target_revision
               const last = events.find((event) => event.instance_id === item.instance_id)
-              const detail = kind === 'task' ? item.schedule ? scheduleLabel(item.schedule) : '仅手动触发'
+              const detail = item.cron_observation ? '系统 cron · ' + (item.schedule ? scheduleLabel(item.schedule) : '无法确认计划')
+                : kind === 'task' ? item.schedule ? scheduleLabel(item.schedule) : '仅手动触发'
                 : [sourceLabel(item), item.runtime_version, item.port && '端口 ' + item.port, elapsed(item.uptime_seconds)].filter(Boolean).join(' · ')
               return <div className="machine-workload" key={item.instance_id}>
                 <div>
                   <div className="machine-name">
                     <strong>{item.display_name}</strong>
-                    <Badge variant={expired ? 'muted' : item.observed_state === 'running' ? 'success' : item.observed_state === 'degraded' ? 'danger' : 'muted'}>
+                    <Badge variant={expired || item.cron_observation ? 'muted' : item.observed_state === 'running' ? 'success' : item.observed_state === 'degraded' ? 'danger' : 'muted'}>
                       {expired ? '历史状态 · ' : ''}{observed(item)}
                     </Badge>
                   </div>
                   <p>{detail} · {kind !== 'task' && item.probe && item.probe !== 'none' ? '探测于 ' : '观测于 '}{time.format(new Date(item.observed_at))}</p>
+                  {item.cron_observation && <CronHistory wallet={wallet} hub={machine.id} item={item} />}
                   {kind === 'candidate' && <p className="machine-permissions">纳管后允许　{permissions(item)}</p>}
                   {!outdated && expired && <p className="machine-failure">观测已过期，等待 Hub 更新后再操作。</p>}
                   {item.deploy_version && item.deploy_version !== item.runtime_version && <p>待部署 {item.deploy_version}</p>}

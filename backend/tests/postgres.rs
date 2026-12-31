@@ -1359,3 +1359,100 @@ async fn machine_operator_without_adopter_permission_cannot_adopt() {
     .await;
     lab.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL"]
+async fn cron_observation_survives_missing_schedule_and_never_sends_report_content() {
+    let lab = Lab::setup().await;
+    let cookie = lab.login().await;
+    lab.enroll("ops").await;
+    let root = lab.root.path();
+    let report = root.join("maintenance.json");
+    fs::write(
+        &report,
+        r#"{"status":"needs-attention","run":"daily-1","duration_seconds":3.25,"items":[{"status":"blocked","result":{"classification":"unresolved"}}],"messages":["private-detail"]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o600)).unwrap();
+    let rules = json!([{"file":format!("fixture-{}",Uuid::new_v4()),"name":"Maintenance","timezone":"Asia/Shanghai",
+        "report":{"path":report,"format":"status_json"}}]);
+    fs::write(
+        root.join("backend/.env"),
+        format!("HUB_CRON_RULES='{}'\n", rules),
+    )
+    .unwrap();
+    lab.cycle("ops", &[]).await;
+    let data = request(lab.get("public/machines").header("cookie", &cookie), 200).await;
+    let item = &data[0]["workloads"][0];
+    assert_eq!(item["workload_type"], "task");
+    assert_eq!(item["observed_state"], "unknown");
+    assert_eq!(item["capabilities"], json!([]));
+    assert_eq!(
+        item["cron_observation"]["report"]["status"],
+        "needs_attention"
+    );
+    let inventory: V = scalar("SELECT inventory_json FROM machine_hubs WHERE id='ops'")
+        .fetch_one(&lab.pg)
+        .await
+        .unwrap();
+    assert!(!inventory.to_string().contains("private-detail"));
+    assert!(!inventory.to_string().contains("maintenance.json"));
+    let instance = item["instance_id"].as_str().unwrap();
+    let history = |hub: &str| {
+        lab.get(&format!(
+            "public/machines/{hub}/cron-reports?instance_id={instance}"
+        ))
+        .header("cookie", &cookie)
+    };
+    request(history("not-authorized"), 404).await;
+    let reports = request(history("ops"), 200).await;
+    assert_eq!(reports[0]["duration_seconds"], 3.25);
+    assert_eq!(reports[0]["blocked_count"], 1);
+    assert_eq!(reports[0]["diagnosis"], "unresolved");
+    assert!(reports[0].get("run_key").is_none());
+    assert!(item["cron_observation"]["report"].get("run_key").is_none());
+    lab.cycle("ops", &[]).await;
+    assert_eq!(
+        request(history("ops"), 200).await.as_array().unwrap().len(),
+        1
+    );
+    fs::write(&report, r#"{"status":"success","run":"daily-1"}"#).unwrap();
+    lab.cycle("ops", &[]).await;
+    let reports = request(history("ops"), 200).await;
+    assert_eq!(reports.as_array().unwrap().len(), 1);
+    assert_eq!(reports[0]["status"], "succeeded");
+
+    let token = fs::read_to_string(root.join("ops")).unwrap();
+    let mut snapshot = inventory;
+    let now = Utc::now();
+    for batch in 0..4 {
+        let mut values: Vec<_> = (0..8)
+            .map(|index| {
+                let n = batch * 8 + index;
+                json!({"status":"failed","exit_code":n,"updated_at":now-Duration::minutes(32-n)})
+            })
+            .collect();
+        snapshot["revision"] = json!(4 + batch);
+        snapshot["instances"][0]["cron_observation"] =
+            json!({"report":values.pop().unwrap(),"previous":values});
+        let put = || {
+            lab.http
+                .put(format!("{}/api/v1/internal/hubs/ops/inventory", lab.base))
+                .json(&snapshot)
+                .bearer_auth(&token)
+        };
+        request(put(), 200).await;
+        request(put(), 200).await;
+    }
+    let reports = request(history("ops"), 200).await;
+    assert_eq!(reports.as_array().unwrap().len(), 30);
+    assert_eq!(reports[0]["status"], "succeeded");
+    assert_eq!(reports[1]["exit_code"], 31);
+    assert_eq!(reports[29]["exit_code"], 3);
+    let count: i64 = scalar("SELECT count(*) FROM machine_cron_reports WHERE hub_id='ops'")
+        .fetch_one(&lab.pg)
+        .await
+        .unwrap();
+    assert_eq!(count, 30);
+    lab.cleanup().await;
+}

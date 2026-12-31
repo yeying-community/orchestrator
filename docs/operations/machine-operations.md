@@ -7,7 +7,7 @@
 ## 当前能力边界
 
 - 中心通过完整钱包地址控制接入和运维权限。`HUB_ENROLLMENT_ADMINS` 控制新增机器，`HUB_MACHINE_ADOPTERS` 按机器指定服务纳管管理员，`HUB_MACHINE_OPERATORS` 按机器指定操作人员。
-- 服务来自本机清单和已启用的发现规则。任务仍由 `HUB_OPERATIONS_FILE` 指向的清单登记。未配置任何适配器时，Hub 只上报机器信息和空清单。
+- 服务来自本机清单和已启用的发现规则。Hub 执行的任务由 `HUB_OPERATIONS_FILE` 登记，已有系统 cron 可用 `HUB_CRON_RULES` 只读观测。未配置任何适配器时，Hub 只上报机器信息和空清单。
 - 每台机器的 Machine Hub 必须使用自己的 HUB_ID、短期凭证、SQLite 状态库和配置文件。不要复制其他机器的凭证或本地状态。
 - 服务启停通过本机模块的 `scripts/starter.sh` 或精确指定的 systemd 单元完成。显式清单还可配置 `scripts/health-check.sh --level all`。控制台显示检查结果、退出码和安全错误码，不显示脚本 stdout、stderr 或日志文件内容。
 - 定时任务由本机执行。计划初始暂停。每次执行最多等待配置的 1 至 900 秒，超时会终止子进程组。控制面不可达时，Hub 不能收取新命令，也不能回传结果。恢复后最多执行一个最近错过的计划时隙。
@@ -18,7 +18,7 @@
 
 ## 1. 部署 Backend 和配置机器授权
 
-从旧版升级时先暂停操作并等待在途命令结束。按[部署与运维](deployment.md)备份和迁移中心库至 `0012_machine_enrollment`，更新 Backend 和 Web 后再逐台更新 Hub。迁移后等待首次新清单，旧版 Web 或 API 调用方提交命令缺少 `target_revision` 会收到 422。新 Hub 会上传 `probe`，旧 Backend 的严格 schema 会拒收该清单。回退时先停新 Hub，再按备份恢复匹配的中心版本。
+从旧版升级时先暂停操作并等待在途命令结束。按[部署与运维](deployment.md)备份和迁移中心库至 `0013_cron_reports`，更新 Backend 和 Web 后再逐台更新 Hub。迁移后等待首次新清单，旧版 Web 或 API 调用方提交命令缺少 `target_revision` 会收到 422。新 Hub 会上传 `probe`，旧 Backend 的严格 schema 会拒收该清单。回退时先停新 Hub，再按备份恢复匹配的中心版本。
 
 Backend 使用 PostgreSQL，并完成 SQL 迁移。在中心 `backend/.env` 中配置非默认的高熵 `HUB_SESSION_SECRET`，并按需要配置以下授权。
 
@@ -129,7 +129,7 @@ macOS 或本地试验可在控制台勾选「前台运行」，使用 `./scripts
 
 ### 3.1 发现活动版本目录
 
-本阶段沿用中心迁移 `0012_machine_enrollment` 和 Hub 本机 SQLite。先升级中心 Backend 和 Web，再升级 Hub。旧 Backend 的严格协议校验不认识发现字段。回退时先在 Hub 关闭发现并重启，再回退中心。已有的显式清单仍可使用。
+本阶段沿用中心迁移 `0013_cron_reports` 和 Hub 本机 SQLite。先升级中心 Backend 和 Web，再升级 Hub。旧 Backend 的严格协议校验不认识发现字段。回退时先在 Hub 关闭发现并重启，再回退中心。已有的显式清单仍可使用。
 
 在受管机器的 `.env` 中增加一行并重启该机器上已有的 Hub。
 
@@ -205,6 +205,31 @@ HUB_DISCOVERY_RULES='[{"id":"router","unit":"yeying-router-localhost.service","s
 应核验目标包中 scripts/starter.sh 的命令、实际 systemd user 服务身份、健康脚本是否非交互，以及启停后的实际健康表现。只开放用户当前可执行且可回退的动作。
 
 ## 4. 接入任务
+
+### 只读观测系统 cron
+
+已有定时任务保持由系统 cron 调度。在 Hub 的根目录 `.env` 增加下列配置，替换为本机的文件名、调度时区和报告路径。
+
+```dotenv
+HUB_CRON_RULES='[{"file":"daily-check","name":"每日巡检","timezone":"Asia/Shanghai","report":{"format":"status_json","path":"/var/lib/check/latest.json"}}]'
+```
+
+每条规则只读取 `/etc/cron.d/<file>`，最多 32 条。文件应以换行结束，大小不超过 16 KiB，包含一条采用五段数字表达式的系统任务，允许注释和环境变量。若有 `CRON_TZ`，须与配置一致。文件缺失、计划不明确或时区不符时显示“计划待核实”。“已读取计划”只表示读取到配置，无法据此判定调度进程已运行或任务执行成功。
+
+可省略 `report`。提供时，路径须为绝对路径，计划和报告都须为 root 或 Hub 运行用户持有的普通文件，不允许符号链接、组写或其他用户写入。支持以下格式。
+
+- `status_json` 读取最大 256 KiB 的 JSON 顶层 `status`。支持成功、失败、运行中、跳过和 `needs-attention` 等状态。
+- `exit_log` 读取最后 8 KiB，末行须完整并以独立字段 `exit=N` 结束，N 范围为 0 到 255。
+
+在“机器运维 → 任务 → 执行历史”查看每项任务最近 30 条已采集报告。按需加载历史，时间按浏览器所在时区显示。普通文件采用修改时间，结构化日志采用结束时间。JSON 提供 `run_id` 或 `run` 时，Hub 只上传其摘要用于去重，并提取有效的 `duration_seconds` 和检查项阻塞、原因待查数量。覆盖写入的报告只能从首次观测开始积累，轮询之间被覆盖的记录可能缺失。
+
+对于含时区的 `start action=run`、`finish action=run exit=N` 日志，Hub 可在 8 KiB 窗口内匹配耗时，最多补报 7 条先前结果。可在 `exit_log` 的 `report` 中加入 `"receipt":{"path":"/var/lib/catalog/latest.json","uid":1001}`。将 UID 替换为实际报告所有者。只有非演练失败回执与最新运行结束时间完全一致时，才显示已识别的上游拉取失败。其他非零退出码保留通用提示，需继续查阅本机报告。
+
+控制台显示归一化结果。不能识别时显示暂无报告。Hub 不上传命令、环境变量、路径或日志正文，也不会为这些任务开放立即执行、启停和补跑。升级时，Backend 通过心跳声明支持该字段后，Hub 才会提交外部计划。
+
+在已配置的 Hub 包根执行 `bin/orchestrator-machine-hub --check` 可预览将要上报的只读任务。核对后重启 Hub，在“机器运维”中查看。不要再把同一计划登记为 Hub 执行的任务。
+
+### 由 Hub 执行脚本
 
 任务脚本放在受管主机本地的受控目录，由 Hub 服务账号直接执行。不要把带密钥的备份上传、数据库操作或外部通知脚本放在公开目录。配置前检查脚本是否会重复发送通知、覆盖备份或改变数据。
 
