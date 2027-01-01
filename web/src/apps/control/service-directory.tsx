@@ -1,6 +1,7 @@
 import { ChevronRight, TriangleAlert } from 'lucide-react'
 
 import { Input } from '../../components/ui/input'
+import { profileTerms } from '../../platform/agents/machines'
 import type { DiscoveryIssue, Machine, Workload } from '../../platform/agents/machines'
 import { connection, observed, permissions, sourceLabel } from './machine-labels'
 
@@ -75,13 +76,13 @@ export function ServiceDirectory({ machines, view, stale, search, onSearch, sele
   const term = search.trim().toLowerCase()
   const rows = machines.flatMap((machine) => entries(machine, view))
     .filter(({ hub, name, machine, item, instance }) =>
-      [hub, name, machine.hostname, instance, item?.runtime_version, item?.service_unit]
+      [...profileTerms(machine), hub, name, machine.display_name, machine.hostname, instance, item?.runtime_version, item?.service_unit]
         .some((value) => value?.toLowerCase().includes(term)))
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.hub.localeCompare(b.hub))
   return <section className="surface-section service-directory">
     <div className="section-heading">
       <h2>{labels[view]} <small>{rows.length} 项 · {new Set(rows.map((row) => row.hub)).size} 台机器</small></h2>
-      <Input type="search" aria-label="搜索服务清单" placeholder="服务、机器、版本或单元" value={search}
+      <Input type="search" aria-label="搜索服务清单" placeholder="服务、机器、IP、版本或单元" value={search}
         onChange={(event) => onSearch(event.target.value)} />
     </div>
     {!rows.length && <div className="empty-state">{term ? '没有匹配项，请调整搜索条件。'
@@ -97,7 +98,7 @@ export function ServiceDirectory({ machines, view, stale, search, onSearch, sele
       return <button key={JSON.stringify([hub, instance])} className="service-row"
         onClick={() => select({ hub, name, instance })}>
         <span><strong>{name}</strong><small>{item ? sourceLabel(item) : '本机发现规则'}</small></span>
-        <span>{hub}<small>{stale ? '连接未知' : connection[machine.status]}</small></span>
+        <span>{machine.display_name ?? hub}<small>{machine.display_name && machine.display_name !== hub && hub + ' · '}{stale ? '连接未知' : connection[machine.status]}</small></span>
         {item ? <>
           <span><code>{item.runtime_version ?? '—'}</code>
             <small className={!historical && ['error', 'degraded'].includes(item.observed_state) ? 'is-problem' : ''}>
